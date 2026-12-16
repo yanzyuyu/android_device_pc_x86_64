@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -18,6 +17,39 @@ RESERVE_BYTES = 64 << 20
 GROW_BYTES = 256 << 20
 INSTALLER_BUFFER = 256 << 10
 GITHUB_ASSET_LIMIT = 1900 << 20
+FOLDER = "lineage"
+LIVE_ID = "live"
+VOLUME_ID = "LINEAGE_PC"
+BIOS_GRUB_DIR = "grub-pc"
+BIOS_GRUB_PREFIX = "/pc-grub"
+BIOS_GRUB_LIB = Path("/usr/lib/grub/i386-pc")
+BIOS_CORE_MODULES = (
+    "biosdisk", "part_msdos", "part_gpt", "fat", "exfat", "ntfs",
+    "ext2", "f2fs", "btrfs", "search", "search_fs_file",
+)
+BIOS_ELTORITO = "boot/grub/i386-pc/eltorito.img"
+BIOS_HYBRID_MBR = BIOS_GRUB_LIB / "boot_hybrid.img"
+ISO_GRUB_PREFIX = "/boot/grub"
+ISO_GRUB_MODULES = (
+    "part_gpt", "part_msdos", "fat", "ext2", "f2fs", "btrfs", "ntfs",
+    "exfat", "iso9660", "search", "search_fs_file", "search_fs_uuid",
+    "normal", "linux", "configfile", "echo", "test", "all_video",
+    "efi_gop", "gfxterm", "font", "gzio", "xzio", "zstd", "reboot",
+    "halt", "chain", "efifwsetup", "loadenv", "sleep", "cat", "search_label",
+)
+BASE_CMDLINE = (
+    "androidboot.hardware=pc androidboot.selinux=permissive "
+    "firmware_class.path=/vendor/firmware console=tty0 loglevel=4 printk.devkmsg=on"
+)
+BOOT_ENTRIES = (
+    ("LineageOS", f"pc.live=1 pc.id={LIVE_ID} quiet"),
+    ("LineageOS (persistent: keep data on the USB stick)", f"pc.live=1 pc.id={LIVE_ID} pc.persist=1 quiet"),
+    ("LineageOS (safe graphics)", f"pc.live=1 pc.id={LIVE_ID} nomodeset"),
+    ("LineageOS (NVIDIA)", f"pc.live=1 pc.id={LIVE_ID} nouveau.modeset=0 quiet"),
+    ("LineageOS (MacBook: Intel GPU, experimental)", f"pc.live=1 pc.id={LIVE_ID} apple_gmux.igd=1 quiet"),
+    ("LineageOS (debug: serial console, kernel log)", f"pc.live=1 pc.id={LIVE_ID} loglevel=7 8250.nr_uarts=4 console=ttyS0,115200"),
+    ("LineageOS (debug: adb over network)", f"pc.live=1 pc.id={LIVE_ID} androidboot.pc.adb=1"),
+)
 DEBLOAT_NAMES = ("CapivaRDP", "PcPrint", "PcRemote", "PcClocks")
 TUNING_PROPS = (
     "profiler.force_disable_err_rpt=1",
@@ -262,17 +294,28 @@ def grub_mkimage_bin():
     raise SystemExit("grub-mkimage is missing")
 
 
-def build_repacked_iso(repo_root, kernel, initrd, system_img, out_iso, work):
-    sys.path.insert(0, str(repo_root / "iso"))
-    sys.path.insert(0, str(repo_root / "secureboot"))
-    import build_iso
+def grub_cfg(folder, extra_args=""):
+    entries = []
+    for title, extra in BOOT_ENTRIES:
+        args = " ".join(filter(None, [BASE_CMDLINE, f"pc.src={folder}", extra, extra_args]))
+        entries.append(f'menuentry "{title}" {{\n    linux /{folder}/kernel {args}\n    initrd /{folder}/initrd.img\n}}\n')
+    help_entry = f'menuentry "Secure Boot: help" {{\n    cat /{folder}/SECURE_BOOT.txt\n}}\n'
+    return "set timeout=5\nset default=0\n\n" + "\n".join(entries) + "\n" + help_entry
 
+
+def copy_bios_modules(out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for mod in [*BIOS_GRUB_LIB.glob("*.mod"), *BIOS_GRUB_LIB.glob("*.lst")]:
+        shutil.copy2(mod, out_dir)
+
+
+def build_repacked_iso(kernel, initrd, system_img, out_iso, work):
     mkimage = grub_mkimage_bin()
-    stamp = build_iso.make_stamp(datetime.now(timezone.utc))
-    uuid = build_iso.iso_uuid(stamp)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "00"
+    uuid = "-".join([stamp[0:4], *(stamp[i:i + 2] for i in range(4, 16, 2))])
 
     tree = work / "iso"
-    folder_dir = tree / build_iso.FOLDER
+    folder_dir = tree / FOLDER
     grub_dir = tree / "boot" / "grub"
     efi_boot_dir = tree / "EFI" / "BOOT"
     folder_dir.mkdir(parents=True, exist_ok=True)
@@ -282,35 +325,48 @@ def build_repacked_iso(repo_root, kernel, initrd, system_img, out_iso, work):
     shutil.copy2(kernel, folder_dir / "kernel")
     shutil.copy2(initrd, folder_dir / "initrd.img")
     os.link(system_img, folder_dir / "system.img")
-    (tree / build_iso.live_id_file(build_iso.FOLDER)).write_text(build_iso.LIVE_ID + "\n", encoding="utf-8")
+    live_id_rel = f"{FOLDER}/install-{LIVE_ID}.id"
+    (tree / live_id_rel).write_text(LIVE_ID + "\n", encoding="utf-8")
     (folder_dir / "SECURE_BOOT.txt").write_text("Unsigned custom Magisk build: disable Secure Boot in BIOS.\n", encoding="utf-8")
 
-    (grub_dir / "grub.cfg").write_text(build_iso.grub_cfg(build_iso.FOLDER), encoding="utf-8")
-    (grub_dir / "loopback.cfg").write_text(build_iso.loopback_cfg(build_iso.FOLDER), encoding="utf-8")
+    (grub_dir / "grub.cfg").write_text(grub_cfg(FOLDER), encoding="utf-8")
+    (grub_dir / "loopback.cfg").write_text(grub_cfg(FOLDER, "iso-scan/filename=${iso_path}"), encoding="utf-8")
 
-    bios_grub_dir = folder_dir / build_iso.BIOS_GRUB_DIR
+    bios_grub_dir = folder_dir / BIOS_GRUB_DIR
     bios_early = work / "bios-early.cfg"
-    bios_early.write_text(build_iso.bios_early_cfg(), encoding="utf-8")
-    build_iso.copy_bios_modules(bios_grub_dir / "i386-pc")
-    run([mkimage, "-O", "i386-pc", "-p", build_iso.BIOS_GRUB_PREFIX, "-c", str(bios_early),
-         "-o", str(bios_grub_dir / "core.img"), *build_iso.BIOS_CORE_MODULES])
-    shutil.copy2(build_iso.BIOS_GRUB_LIB / "boot.img", bios_grub_dir / "boot.img")
+    bios_early.write_text(f"search --no-floppy --set=root --file {BIOS_GRUB_PREFIX}/grub.cfg\nset prefix=($root){BIOS_GRUB_PREFIX}\n", encoding="utf-8")
+    copy_bios_modules(bios_grub_dir / "i386-pc")
+    run([mkimage, "-O", "i386-pc", "-p", BIOS_GRUB_PREFIX, "-c", str(bios_early),
+         "-o", str(bios_grub_dir / "core.img"), *BIOS_CORE_MODULES])
+    shutil.copy2(BIOS_GRUB_LIB / "boot.img", bios_grub_dir / "boot.img")
 
-    build_iso.copy_bios_modules(grub_dir / "i386-pc")
-    run([mkimage, "-O", "i386-pc-eltorito", "-p", build_iso.ISO_GRUB_PREFIX,
-         "-o", str(tree / build_iso.BIOS_ELTORITO), "biosdisk", "iso9660"])
+    copy_bios_modules(grub_dir / "i386-pc")
+    run([mkimage, "-O", "i386-pc-eltorito", "-p", ISO_GRUB_PREFIX,
+         "-o", str(tree / BIOS_ELTORITO), "biosdisk", "iso9660"])
 
     efi_early = work / "efi-early.cfg"
-    efi_early.write_text(build_iso.iso_grub_early_cfg(uuid), encoding="utf-8")
+    efi_early.write_text(
+        f"search --no-floppy --set=root --file /{live_id_rel}\n"
+        f"search --no-floppy --set=root --fs-uuid {uuid}\n"
+        f"set prefix=($root){ISO_GRUB_PREFIX}\n",
+        encoding="utf-8",
+    )
     bootx64 = efi_boot_dir / "BOOTX64.EFI"
-    run([mkimage, "-O", "x86_64-efi", "-p", build_iso.ISO_GRUB_PREFIX, "-c", str(efi_early),
-         "-o", str(bootx64), *build_iso.ISO_GRUB_MODULES])
+    run([mkimage, "-O", "x86_64-efi", "-p", ISO_GRUB_PREFIX, "-c", str(efi_early),
+         "-o", str(bootx64), *ISO_GRUB_MODULES])
 
     efi_img = tree / "efi.img"
-    for cmd in build_iso.esp_image_commands(efi_img, 8 << 20, [("EFI/BOOT/BOOTX64.EFI", bootx64)]):
-        run(cmd)
+    run(["mkfs.vfat", "-C", "-n", VOLUME_ID, str(efi_img), str((8 << 20) // 1024)])
+    run(["mmd", "-i", str(efi_img), "::/EFI", "::/EFI/BOOT"])
+    run(["mcopy", "-i", str(efi_img), str(bootx64), "::/EFI/BOOT/BOOTX64.EFI"])
 
-    run(build_iso.xorriso_args(out_iso, tree, stamp))
+    run([
+        "xorriso", "-as", "mkisofs", "-graft-points", f"--modification-date={stamp}",
+        "-b", BIOS_ELTORITO, "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", "--grub2-boot-info",
+        "--grub2-mbr", str(BIOS_HYBRID_MBR),
+        "--efi-boot", "efi.img", "-efi-boot-part", "--efi-boot-image", "--protective-msdos-label",
+        "-r", "-iso-level", "3", "-volid", VOLUME_ID, "-o", str(out_iso), str(tree),
+    ])
 
 
 def compress_output(iso_path, out_dir):
@@ -377,7 +433,7 @@ def main():
 
         iso_name = f"lineage-pc-{args.flavor}-magisk-{version}.iso"
         out_iso = args.out_dir / iso_name
-        build_repacked_iso(repo_root, kernel, initrd, system_img, out_iso, work)
+        build_repacked_iso(kernel, initrd, system_img, out_iso, work)
         compress_output(out_iso, args.out_dir)
 
     (args.out_dir / "version.txt").write_text(version + "\n", encoding="utf-8")
