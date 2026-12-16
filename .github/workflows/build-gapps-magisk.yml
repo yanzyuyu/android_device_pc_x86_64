@@ -1,0 +1,75 @@
+name: Build LineageOS PC GApps Magisk ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: OS edition flavor
+        type: choice
+        options:
+          - gapps
+          - microg
+        default: gapps
+      debloat:
+        description: Apply safe debloat and build.prop tuning
+        type: boolean
+        default: true
+      magisk_url:
+        description: Optional custom Magisk APK URL
+        type: string
+        default: ""
+      release_tag:
+        description: Optional custom GitHub Release tag
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools e2fsprogs zstd p7zip-full attr
+
+      - name: Repack ISO with Magisk
+        run: |
+          DEBLOAT_FLAG=""
+          if [ "${{ inputs.debloat }}" = "true" ]; then
+            DEBLOAT_FLAG="--debloat"
+          fi
+          sudo python3 scripts/repack_gapps_magisk.py \
+            --flavor "${{ inputs.flavor }}" \
+            $DEBLOAT_FLAG \
+            --magisk-url "${{ inputs.magisk_url }}" \
+            --out-dir dist
+          sudo chown -R "$USER:$USER" dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(cat dist/version.txt)
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="lineage-pc-${{ inputs.flavor }}-magisk-${VERSION}"
+          fi
+          rm -f dist/version.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "LineageOS PC (${{ inputs.flavor }}) + Magisk ${VERSION}" \
+              --notes "Repacked official ${VERSION} (${{ inputs.flavor }}) with Magisk x86_64."
+          fi
